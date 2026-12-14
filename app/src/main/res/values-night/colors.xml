@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="panos_paper">#111110</color>
+    <color name="panos_surface">#1A1A18</color>
+    <color name="panos_ink">#F5F5F2</color>
+    <color name="panos_ink_sec">#A3A39D</color>
+    <color name="panos_line">#2C2C29</color>
+</resources>

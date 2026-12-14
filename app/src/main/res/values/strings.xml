@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">盘枢</string>
+    <string name="error_title">网络连接异常</string>
+    <string name="error_desc">盘枢需要联网检索最新存活的网盘分享目录，请检查网络或切换 Wi-Fi / 移动数据后重试。</string>
+    <string name="btn_retry">重新加载</string>
+    <string name="btn_open_browser">在系统浏览器打开</string>
+    <string name="exit_confirm">再按一次退出盘枢</string>
+    <string name="copied_toast">已复制到剪贴板</string>
+    <string name="download_started">已开始下载，请在系统通知栏查看</string>
+    <string name="app_not_installed">未检测到对应网盘 App，正在用浏览器打开</string>
+    <string name="update_title">发现盘枢新版本 %1$s</string>
+    <string name="update_message">建议更新到最新版本，获取更好的网盘唤起体验与稳定性优化。</string>
+    <string name="update_now">立即下载</string>
+    <string name="update_later">稍后再说</string>
+</resources>

@@ -1,0 +1,125 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Resolve version metadata
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VER_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VER_NAME="1.0.0"
+          fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${VER_NAME%%-*}"
+          MAJOR=${MAJOR:-1}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+          VER_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          echo "name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        shell: bash
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "${RUNNER_TEMP}/panos-release.p12"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/panos-release.p12" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease \
+            -PPANOS_VERSION_NAME="${{ steps.ver.outputs.name }}" \
+            -PPANOS_VERSION_CODE="${{ steps.ver.outputs.code }}" \
+            --stacktrace
+
+      - name: Verify APK signature & package artifacts
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SIGNED="app/build/outputs/apk/release/app-release.apk"
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ -f "$SIGNED" ]; then
+            SRC="$SIGNED"
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+            "$APKSIGNER" verify --verbose --print-certs "$SRC"
+          else
+            SRC="$UNSIGNED"
+          fi
+          VER="${{ steps.ver.outputs.name }}"
+          cp "$SRC" "dist/PanOS-v${VER}.apk"
+          cp "$SRC" "dist/PanOS-latest.apk"
+          (cd dist && sha256sum "PanOS-v${VER}.apk" "PanOS-latest.apk" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: panos-android-apk
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${{ steps.ver.outputs.name }}"
+          SIZE="$(du -h "dist/PanOS-v${VER}.apk" | awk '{print $1}')"
+          SHA="$(awk '/PanOS-v/ {print $1}' dist/SHA256SUMS.txt)"
+          cat > release-notes.md <<EOF
+          ## 盘枢 PanOS 安卓轻量版 (${TAG})
+
+          - **安装包大小**：${SIZE}（纯 Kotlin 原生壳，R8 裁剪，零广告无后台常驻）
+          - **支持系统**：Android 7.0+ 及鸿蒙 HarmonyOS 2 / 3 / 4
+          - **核心能力**：全屏无地址栏沉浸浏览、自动唤起本机夸克/百度/阿里/UC/115/迅雷等网盘 App、原生返回键历史栈、STRM/M3U 文件下载、内置轻量版本更新提醒
+          - **SHA-256**：\`${SHA}\`
+
+          > 首次从官网/GitHub 安装 APK 时，华为/小米/OPPO 等系统可能弹出「未经过应用商店检测」提示，点击「仍要安装」即可。纯血鸿蒙 5+（HarmonyOS NEXT）请访问 [https://pansu.cc/app](https://pansu.cc/app) 使用华为浏览器添加到桌面。
+          EOF
+          gh release create "${TAG}" \
+            "dist/PanOS-v${VER}.apk" \
+            "dist/PanOS-latest.apk" \
+            "dist/SHA256SUMS.txt" \
+            --title "盘枢 PanOS Android ${TAG}" \
+            --notes-file release-notes.md
