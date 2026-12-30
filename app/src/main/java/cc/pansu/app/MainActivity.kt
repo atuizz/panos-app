@@ -3,6 +3,8 @@ package cc.pansu.app
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -11,6 +13,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.os.Message
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.URLUtil
@@ -43,10 +46,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var errorView: LinearLayout
+    private lateinit var routeStatusText: TextView
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastBackPressedAt = 0L
     private var currentLoadFailed = false
+    private var mainFrameAutoRetries = 0
+    private var pendingInitialUrl: String? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -67,6 +73,7 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webView)
         progressBar = findViewById(R.id.progressBar)
         errorView = findViewById(R.id.errorView)
+        routeStatusText = findViewById(R.id.routeStatusText)
 
         val isSystemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
@@ -78,10 +85,25 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
 
         if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState)
+            EdgeTunnelManager.ensureReady(this) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        webView.restoreState(savedInstanceState)
+                    }
+                }
+            }
         } else {
             val initialUrl = resolveIncomingUrl(intent) ?: "${BuildConfig.PRIMARY_ORIGIN}/?source=android-app"
-            webView.loadUrl(initialUrl)
+            pendingInitialUrl = initialUrl
+            EdgeTunnelManager.ensureReady(this) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        val target = pendingInitialUrl ?: initialUrl
+                        pendingInitialUrl = null
+                        webView.loadUrl(target)
+                    }
+                }
+            }
         }
 
         UpdateChecker.checkIfDue(this, BuildConfig.VERSION_NAME) { release ->
@@ -168,6 +190,7 @@ class MainActivity : AppCompatActivity() {
                 progressBar.visibility = View.GONE
                 swipeRefresh.isRefreshing = false
                 if (!currentLoadFailed) {
+                    mainFrameAutoRetries = 0
                     errorView.visibility = View.GONE
                 }
             }
@@ -179,8 +202,31 @@ class MainActivity : AppCompatActivity() {
             ) {
                 if (request?.isForMainFrame == true) {
                     currentLoadFailed = true
+                    val failedUrl = request.url?.toString()
+                    if (LinkRouter.isSafeInternalTarget(failedUrl)) {
+                        EdgeTunnelManager.reportMainFrameError()
+                    }
+                    if (mainFrameAutoRetries < MAX_MAIN_FRAME_AUTO_RETRIES) {
+                        mainFrameAutoRetries++
+                        errorView.visibility = View.GONE
+                        progressBar.visibility = View.VISIBLE
+                        webView.postDelayed(
+                            {
+                                if (!isFinishing && !isDestroyed) {
+                                    if (!failedUrl.isNullOrBlank()) {
+                                        webView.loadUrl(failedUrl)
+                                    } else {
+                                        webView.reload()
+                                    }
+                                }
+                            },
+                            AUTO_RETRY_DELAY_MS,
+                        )
+                        return
+                    }
                     swipeRefresh.isRefreshing = false
                     progressBar.visibility = View.GONE
+                    updateRouteStatusLabel()
                     errorView.visibility = View.VISIBLE
                 }
             }
@@ -261,15 +307,59 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupErrorControls() {
         findViewById<TextView>(R.id.btnRetry).setOnClickListener {
-            errorView.visibility = View.GONE
-            if (webView.url.isNullOrBlank()) {
-                webView.loadUrl("${BuildConfig.PRIMARY_ORIGIN}/?source=android-app")
-            } else {
-                webView.reload()
-            }
+            switchRouteAndReload()
         }
         findViewById<TextView>(R.id.btnOpenBrowser).setOnClickListener {
             openExternally(BuildConfig.PRIMARY_ORIGIN)
+        }
+    }
+
+    fun switchRouteAndReload() {
+        mainFrameAutoRetries = 0
+        errorView.visibility = View.GONE
+        progressBar.visibility = View.VISIBLE
+        EdgeTunnelManager.reportMainFrameError()
+        EdgeTunnelManager.forceRefreshNodes()
+        Toast.makeText(this, R.string.route_status_switching, Toast.LENGTH_SHORT).show()
+        webView.postDelayed(
+            {
+                if (!isFinishing && !isDestroyed) {
+                    if (webView.url.isNullOrBlank()) {
+                        webView.loadUrl("${BuildConfig.PRIMARY_ORIGIN}/?source=android-app")
+                    } else {
+                        webView.reload()
+                    }
+                }
+            },
+            350L,
+        )
+    }
+
+    fun shareTextNatively(title: String, text: String) {
+        val body = text.trim()
+        if (body.isEmpty()) return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            if (title.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, title.trim())
+            putExtra(Intent.EXTRA_TEXT, body)
+        }
+        try {
+            startActivity(Intent.createChooser(shareIntent, getString(R.string.share_chooser_title)))
+        } catch (_: ActivityNotFoundException) {
+            // No share handler installed.
+        }
+    }
+
+    fun performHapticClick() {
+        webView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun updateRouteStatusLabel() {
+        val netLabel = EdgeTunnelManager.describeNetworkType(this)
+        routeStatusText.text = if (netLabel == null) {
+            getString(R.string.route_status_offline)
+        } else {
+            getString(R.string.route_status_hint, netLabel)
         }
     }
 
@@ -311,6 +401,12 @@ class MainActivity : AppCompatActivity() {
 
     fun openExternally(url: String) {
         if (LinkRouter.classify(url) == RouteAction.BLOCK) return
+        val extractedPwd = LinkRouter.extractSharePassword(url)
+        if (!extractedPwd.isNullOrBlank()) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("PanOS", extractedPwd))
+            Toast.makeText(this, getString(R.string.copied_pwd_toast, extractedPwd), Toast.LENGTH_SHORT).show()
+        }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -374,19 +470,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolveIncomingUrl(intent: Intent?): String? {
-        if (intent?.action != Intent.ACTION_VIEW) return null
-        val data = intent.dataString ?: return null
-        return if (LinkRouter.isSafeInternalTarget(data)) data else null
+        return when (intent?.action) {
+            Intent.ACTION_VIEW -> {
+                val data = intent.dataString ?: return null
+                if (LinkRouter.isSafeInternalTarget(data)) data else null
+            }
+            Intent.ACTION_SEND -> {
+                if (intent.type?.startsWith("text/") != true) return null
+                val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+                LinkRouter.buildSearchUrlFromSharedText(shared, BuildConfig.PRIMARY_ORIGIN)
+            }
+            else -> null
+        }
     }
 
     private fun showUpdateDialog(release: ReleaseInfo) {
+        val message = release.notes.ifBlank { getString(R.string.update_message) }
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.update_title, release.versionTag))
-            .setMessage(R.string.update_message)
+            .setMessage(message)
             .setPositiveButton(R.string.update_now) { _, _ ->
-                openExternally(release.downloadUrl)
+                if (release.downloadUrl.endsWith(".apk", ignoreCase = true)) {
+                    enqueueDownload(
+                        url = release.downloadUrl,
+                        userAgent = webView.settings.userAgentString,
+                        contentDisposition = "attachment; filename=\"PanOS-${release.versionTag}.apk\"",
+                        mimetype = "application/vnd.android.package-archive",
+                    )
+                } else {
+                    openExternally(release.downloadUrl)
+                }
             }
             .setNegativeButton(R.string.update_later, null)
             .show()
+    }
+
+    companion object {
+        private const val MAX_MAIN_FRAME_AUTO_RETRIES = 2
+        private const val AUTO_RETRY_DELAY_MS = 280L
     }
 }

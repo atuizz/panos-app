@@ -49,4 +49,28 @@ class LinkRouterTest {
         assertFalse(LinkRouter.isSafeInternalTarget("http://pansu.cc/"))
         assertFalse(LinkRouter.isSafeInternalTarget("https://evil.example/"))
     }
+
+    @Test
+    fun extractsNetdiskSharePasswordAndIgnoresUnrelatedUrls() {
+        assertEquals("a1b2", LinkRouter.extractSharePassword("https://pan.baidu.com/s/1abc123?pwd=a1b2"))
+        assertEquals("9x8y", LinkRouter.extractSharePassword("https://pan.quark.cn/s/abcdef12?code=9x8y&from=panos"))
+        assertEquals("lz66", LinkRouter.extractSharePassword("https://www.lanzn.com/iTest123#lz66"))
+        assertEquals(null, LinkRouter.extractSharePassword("https://pan.quark.cn/s/abcdef12"))
+        assertEquals(null, LinkRouter.extractSharePassword("https://example.com/?pwd=1234"))
+        assertEquals(null, LinkRouter.extractSharePassword("https://pan.baidu.com/s/1abc?pwd=too_long_invalid_token_12345"))
+    }
+
+    @Test
+    fun buildsSearchUrlFromSharedTextSafely() {
+        assertEquals(
+            "https://pansu.cc/s/JyPvX9Z0nn",
+            LinkRouter.buildSearchUrlFromSharedText("看看这个资源 https://pansu.cc/s/JyPvX9Z0nn。"),
+        )
+        assertEquals(
+            "https://pansu.cc/?q=%E6%B2%99%E4%B8%982%204K&source=android-share",
+            LinkRouter.buildSearchUrlFromSharedText("《沙丘2 4K》\nhttps://v.douyin.com/abc123"),
+        )
+        assertEquals(null, LinkRouter.buildSearchUrlFromSharedText("   "))
+        assertEquals(null, LinkRouter.buildSearchUrlFromSharedText("https://v.douyin.com/only-link"))
+    }
 }

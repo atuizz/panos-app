@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:targetApi="25">
+    <shortcut
+        android:shortcutId="panos_search"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="cc.pansu.app"
+            android:targetClass="cc.pansu.app.MainActivity"
+            android:data="https://pansu.cc/?source=android-shortcut" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="panos_trending"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_trending_short"
+        android:shortcutLongLabel="@string/shortcut_trending_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="cc.pansu.app"
+            android:targetClass="cc.pansu.app.MainActivity"
+            android:data="https://pansu.cc/trending" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="panos_wishes"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_wishes_short"
+        android:shortcutLongLabel="@string/shortcut_wishes_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="cc.pansu.app"
+            android:targetClass="cc.pansu.app.MainActivity"
+            android:data="https://pansu.cc/wishes" />
+    </shortcut>
+</shortcuts>

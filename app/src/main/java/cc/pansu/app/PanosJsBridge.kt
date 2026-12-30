@@ -16,6 +16,9 @@ class PanosJsBridge(
     fun getVersion(): String = BuildConfig.VERSION_NAME
 
     @JavascriptInterface
+    fun getActiveRoute(): String = EdgeTunnelManager.activeRouteSummary()
+
+    @JavascriptInterface
     fun setTheme(dark: Boolean) {
         activity.runOnUiThread {
             activity.applySystemBarsTheme(dark)
@@ -35,6 +38,27 @@ class PanosJsBridge(
     fun openExternal(url: String) {
         activity.runOnUiThread {
             activity.openExternally(url)
+        }
+    }
+
+    @JavascriptInterface
+    fun shareText(title: String, text: String) {
+        activity.runOnUiThread {
+            activity.shareTextNatively(title, text)
+        }
+    }
+
+    @JavascriptInterface
+    fun hapticClick() {
+        activity.runOnUiThread {
+            activity.performHapticClick()
+        }
+    }
+
+    @JavascriptInterface
+    fun switchRouteAndReload() {
+        activity.runOnUiThread {
+            activity.switchRouteAndReload()
         }
     }
 }

@@ -9,17 +9,26 @@ import java.util.concurrent.Executors
 data class ReleaseInfo(
     val versionTag: String,
     val downloadUrl: String,
+    val notes: String = "",
 )
 
 /**
- * Lightweight, store-free update checker backed by GitHub Releases API.
- * Throttled to at most once every 12 hours; silently no-ops when offline.
+ * Dual-source, store-free update checker:
+ * 1. Primary: first-party `https://dl.pansu.cc/downloads/latest.json` dialed via healthy edge IPs
+ *    so mainland China users reliably receive updates without needing GitHub connectivity.
+ * 2. Fallback: GitHub Releases API (`api.github.com/repos/atuizz/panos-app/releases/latest`).
  */
 object UpdateChecker {
     private const val PREF_NAME = "panos_update_prefs"
     private const val KEY_LAST_CHECK = "last_check_ms"
     private const val CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
-    private val executor = Executors.newSingleThreadExecutor()
+    private const val PRIMARY_FEED_HOST = "dl.pansu.cc"
+    private const val PRIMARY_FEED_PATH = "/downloads/latest.json"
+    private const val PRIMARY_TIMEOUT_MS = 3000
+
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "panos-update-check").apply { isDaemon = true }
+    }
 
     fun checkIfDue(context: Context, currentVersion: String, onAvailable: (ReleaseInfo) -> Unit) {
         val appCtx = context.applicationContext
@@ -30,14 +39,44 @@ object UpdateChecker {
         prefs.edit().putLong(KEY_LAST_CHECK, now).apply()
 
         executor.execute {
-            val info = fetchLatestRelease(currentVersion)
+            val info = fetchLatestFromFirstParty(currentVersion)
+                ?: fetchLatestFromGitHub(currentVersion)
             if (info != null) {
                 onAvailable(info)
             }
         }
     }
 
-    private fun fetchLatestRelease(currentVersion: String): ReleaseInfo? {
+    internal fun parseFirstPartyMetadata(rawJson: String, currentVersion: String): ReleaseInfo? {
+        return try {
+            val json = JSONObject(rawJson)
+            val rawVer = json.optString("version", "").trim()
+            if (rawVer.isEmpty() || !VersionComparator.isNewer(rawVer, currentVersion)) return null
+            val tag = if (rawVer.startsWith("v", ignoreCase = true)) rawVer else "v$rawVer"
+            val apkUrl = json.optString("apk_url", "").trim()
+            if (!apkUrl.startsWith("https://", ignoreCase = true)) return null
+            val notes = json.optString("notes", "").trim()
+            ReleaseInfo(versionTag = tag, downloadUrl = apkUrl, notes = notes)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchLatestFromFirstParty(currentVersion: String): ReleaseInfo? {
+        val candidates = EdgeTunnelManager.candidateEdgeIps(limit = 3)
+        for (ip in candidates) {
+            val body = EdgeNodePool.fetchTextViaEdgeIp(ip, PRIMARY_FEED_HOST, PRIMARY_FEED_PATH, PRIMARY_TIMEOUT_MS)
+            if (!body.isNullOrBlank()) {
+                val parsed = parseFirstPartyMetadata(body, currentVersion)
+                if (parsed != null) return parsed
+                // Valid JSON response already up-to-date: no need to hit GitHub.
+                if (body.contains("\"version\"")) return null
+            }
+        }
+        return null
+    }
+
+    private fun fetchLatestFromGitHub(currentVersion: String): ReleaseInfo? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(BuildConfig.UPDATE_API_URL).openConnection() as HttpURLConnection).apply {
