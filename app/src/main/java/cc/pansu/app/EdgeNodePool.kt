@@ -503,6 +503,7 @@ class EdgeNodePool(
                 var total = 0
                 var headerEnd = -1
                 var expectedContentLength = -1
+                var headerText = ""
                 while (total < buf.size) {
                     val n = input.read(buf, total, buf.size - total)
                     if (n <= 0) break
@@ -510,8 +511,8 @@ class EdgeNodePool(
                     if (headerEnd < 0) {
                         headerEnd = findHeaderEnd(buf, total)
                         if (headerEnd > 0) {
-                            val headerStr = String(buf, 0, headerEnd - 4, Charsets.US_ASCII)
-                            expectedContentLength = parseContentLength(headerStr)
+                            headerText = String(buf, 0, headerEnd - 4, Charsets.US_ASCII)
+                            expectedContentLength = parseContentLength(headerText)
                         }
                     }
                     if (headerEnd > 0 && expectedContentLength >= 0 && total - headerEnd >= expectedContentLength) {
@@ -519,14 +520,23 @@ class EdgeNodePool(
                     }
                 }
                 if (total <= 0) return null
-                val rawResp = String(buf, 0, total, Charsets.UTF_8)
-                val sepIdx = rawResp.indexOf("\r\n\r\n")
-                val headerPart = if (sepIdx > 0) rawResp.substring(0, sepIdx) else rawResp
-                val bodyPart = if (sepIdx > 0) rawResp.substring(sepIdx + 4) else ""
+                val headerPart = if (headerEnd > 0) headerText else String(buf, 0, total, Charsets.US_ASCII)
                 val firstLine = headerPart.lineSequence().firstOrNull().orEmpty()
                 val tokens = firstLine.split(' ')
                 val code = tokens.getOrNull(1)?.toIntOrNull() ?: return null
-                SimpleHttpResponse(statusCode = code, body = bodyPart)
+                val rawBodyBytes = if (headerEnd > 0 && total > headerEnd) {
+                    val avail = total - headerEnd
+                    val bodyLen = if (expectedContentLength >= 0) minOf(avail, expectedContentLength) else avail
+                    buf.copyOfRange(headerEnd, headerEnd + bodyLen)
+                } else {
+                    ByteArray(0)
+                }
+                val bodyBytes = if (isChunkedTransferEncoding(headerPart)) {
+                    decodeChunkedBytes(rawBodyBytes)
+                } else {
+                    rawBodyBytes
+                }
+                SimpleHttpResponse(statusCode = code, body = String(bodyBytes, Charsets.UTF_8))
             } catch (_: Exception) {
                 null
             } finally {
@@ -563,6 +573,53 @@ class EdgeNodePool(
                 }
             }
             return -1
+        }
+
+        private fun isChunkedTransferEncoding(headerPart: String): Boolean {
+            for (line in headerPart.lineSequence()) {
+                val idx = line.indexOf(':')
+                if (idx <= 0) continue
+                if (line.substring(0, idx).trim().equals("Transfer-Encoding", ignoreCase = true)) {
+                    return line.substring(idx + 1).contains("chunked", ignoreCase = true)
+                }
+            }
+            return false
+        }
+
+        /**
+         * Decodes HTTP/1.1 Transfer-Encoding: chunked payloads on raw bytes so multi-byte
+         * UTF-8 responses (such as Chinese release notes in latest.json) stay intact.
+         */
+        internal fun decodeChunkedBytes(raw: ByteArray): ByteArray {
+            val out = java.io.ByteArrayOutputStream(raw.size)
+            var pos = 0
+            while (pos < raw.size) {
+                var crlf = -1
+                var i = pos
+                while (i + 1 < raw.size) {
+                    if (raw[i] == '\r'.code.toByte() && raw[i + 1] == '\n'.code.toByte()) {
+                        crlf = i
+                        break
+                    }
+                    i++
+                }
+                if (crlf < 0) return raw
+                val sizeToken = String(raw, pos, crlf - pos, Charsets.US_ASCII)
+                    .substringBefore(';')
+                    .trim()
+                val chunkSize = sizeToken.toIntOrNull(16) ?: return raw
+                pos = crlf + 2
+                if (chunkSize == 0) {
+                    return out.toByteArray()
+                }
+                if (chunkSize < 0 || pos + chunkSize > raw.size) return raw
+                out.write(raw, pos, chunkSize)
+                pos += chunkSize
+                if (pos + 1 < raw.size && raw[pos] == '\r'.code.toByte() && raw[pos + 1] == '\n'.code.toByte()) {
+                    pos += 2
+                }
+            }
+            return if (out.size() > 0) out.toByteArray() else raw
         }
     }
 }

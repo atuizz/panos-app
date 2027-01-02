@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -19,8 +22,16 @@ object EdgeTunnelManager {
     private const val WARM_TTL_MS = 24L * 60L * 60L * 1000L
 
     private val lock = Any()
-    private val callbackExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "panos-proxy-ctrl").apply { isDaemon = true }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { command ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            command.run()
+        } else {
+            mainHandler.post(command)
+        }
+    }
+    private val setupExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "panos-proxy-setup").apply { isDaemon = true }
     }
     private val networkCallbackRegistered = AtomicBoolean(false)
 
@@ -36,72 +47,144 @@ object EdgeTunnelManager {
     @Volatile
     private var proxyOverrideApplied = false
 
+    @Volatile
+    private var proxyBypassedForSession = false
+
     fun ensureReady(context: Context, onReady: () -> Unit) {
         val appCtx = context.applicationContext
         appContext = appCtx
         registerNetworkObserverOnce(appCtx)
 
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        if (proxyBypassedForSession || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             onReady()
             return
         }
 
-        val activeProxy: LocalConnectProxy
-        val activePool: EdgeNodePool
-        val alreadyApplied: Boolean
-        try {
+        val currentProxy = proxy
+        val currentPool = pool
+        if (proxyOverrideApplied && currentProxy != null && currentProxy.isRunning && currentPool != null) {
+            currentPool.triggerRefreshAsync(force = false)
+            onReady()
+            return
+        }
+
+        setupExecutor.execute {
+            val activeProxy: LocalConnectProxy
+            val activePool: EdgeNodePool
+            val alreadyApplied: Boolean
+            try {
+                synchronized(lock) {
+                    if (proxyBypassedForSession) {
+                        mainHandler.post { onReady() }
+                        return@execute
+                    }
+                    val p = pool ?: EdgeNodePool(
+                        onVerifiedBest = { ip, rttMs -> saveWarmNode(appCtx, ip, rttMs) },
+                    ).also {
+                        loadWarmNode(appCtx, it)
+                        pool = it
+                    }
+                    val lp = proxy?.takeIf { it.isRunning } ?: LocalConnectProxy(p).also {
+                        it.start()
+                        proxy = it
+                    }
+                    activePool = p
+                    activeProxy = lp
+                    alreadyApplied = proxyOverrideApplied
+                }
+            } catch (_: Exception) {
+                mainHandler.post { onReady() }
+                return@execute
+            }
+
+            activePool.triggerRefreshAsync(force = false)
+
+            if (alreadyApplied) {
+                mainHandler.post { onReady() }
+                return@execute
+            }
+
+            // Verify 127.0.0.1:<port> actually accepts IPv4 loopback connections before overriding WebView proxy.
+            if (!activeProxy.verifyLoopbackReachable()) {
+                synchronized(lock) {
+                    proxyBypassedForSession = true
+                    proxyOverrideApplied = false
+                    proxy?.close()
+                    proxy = null
+                }
+                mainHandler.post { onReady() }
+                return@execute
+            }
+
+            mainHandler.post {
+                if (proxyBypassedForSession) {
+                    onReady()
+                    return@post
+                }
+                try {
+                    val builder = ProxyConfig.Builder()
+                        .addProxyRule("http://127.0.0.1:${activeProxy.port}")
+                        .addDirect()
+
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE_REVERSE_BYPASS)) {
+                        // Only route pansu.cc / www.pansu.cc through the loopback racing tunnel;
+                        // all third-party images/assets bypass the proxy completely.
+                        for (host in EdgeNodePool.TARGET_HOSTS) {
+                            builder.addBypassRule(host)
+                        }
+                        builder.setReverseBypassEnabled(true)
+                    } else {
+                        builder.addBypassRule("<local>")
+                    }
+
+                    ProxyController.getInstance().setProxyOverride(
+                        builder.build(),
+                        mainExecutor,
+                    ) {
+                        proxyOverrideApplied = true
+                        onReady()
+                    }
+                } catch (_: Exception) {
+                    // Fail-safe: fall back to direct WebView networking if WebView rejects proxy override.
+                    onReady()
+                }
+            }
+        }
+    }
+
+    /**
+     * Session-level circuit breaker: if WebView ever still reports ERR_PROXY_CONNECTION_FAILED
+     * on an exotic ROM, clear the proxy override immediately so direct networking takes over.
+     */
+    fun fallbackToDirect(onCleared: () -> Unit) {
+        synchronized(lock) {
+            proxyBypassedForSession = true
+            proxyOverrideApplied = false
+        }
+        mainHandler.post {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                closeProxyAsync()
+                onCleared()
+                return@post
+            }
+            try {
+                ProxyController.getInstance().clearProxyOverride(mainExecutor) {
+                    closeProxyAsync()
+                    onCleared()
+                }
+            } catch (_: Exception) {
+                closeProxyAsync()
+                onCleared()
+            }
+        }
+    }
+
+    private fun closeProxyAsync() {
+        setupExecutor.execute {
             synchronized(lock) {
-                val p = pool ?: EdgeNodePool(
-                    onVerifiedBest = { ip, rttMs -> saveWarmNode(appCtx, ip, rttMs) },
-                ).also {
-                    loadWarmNode(appCtx, it)
-                    pool = it
-                }
-                val lp = proxy ?: LocalConnectProxy(p).also {
-                    it.start()
-                    proxy = it
-                }
-                activePool = p
-                activeProxy = lp
-                alreadyApplied = proxyOverrideApplied
+                proxy?.close()
+                proxy = null
             }
-        } catch (_: Exception) {
-            onReady()
-            return
-        }
-
-        activePool.triggerRefreshAsync(force = false)
-
-        if (alreadyApplied) {
-            onReady()
-            return
-        }
-
-        try {
-            val builder = ProxyConfig.Builder()
-                .addProxyRule("127.0.0.1:${activeProxy.port}")
-
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE_REVERSE_BYPASS)) {
-                // Only route pansu.cc / www.pansu.cc through the loopback racing tunnel;
-                // all third-party images/assets bypass the proxy completely.
-                for (host in EdgeNodePool.TARGET_HOSTS) {
-                    builder.addBypassRule(host)
-                }
-                builder.setReverseBypassEnabled(true)
-            } else {
-                builder.addBypassRule("<local>")
-            }
-
-            ProxyController.getInstance().setProxyOverride(
-                builder.build(),
-                callbackExecutor,
-            ) {
-                proxyOverrideApplied = true
-                onReady()
-            }
-        } catch (_: Exception) {
-            // Fail-safe: fall back to direct WebView networking if WebView rejects proxy override.
-            onReady()
         }
     }
 

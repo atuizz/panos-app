@@ -9,7 +9,7 @@ import org.junit.Test
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
-import java.net.InetAddress
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -138,8 +138,31 @@ class EdgeTunnelTest {
     }
 
     @Test
+    fun decodeChunkedBytesHandlesUtf8AndMultiChunkPayloads() {
+        val part1 = "{\"version\":\"1.1.1\",\"notes\":\"修复线路"
+        val part2 = "连接失败\"}"
+        val b1 = part1.toByteArray(Charsets.UTF_8)
+        val b2 = part2.toByteArray(Charsets.UTF_8)
+        val wire = java.io.ByteArrayOutputStream().apply {
+            write("${b1.size.toString(16)};ext=1\r\n".toByteArray(Charsets.US_ASCII))
+            write(b1)
+            write("\r\n".toByteArray(Charsets.US_ASCII))
+            write("${b2.size.toString(16)}\r\n".toByteArray(Charsets.US_ASCII))
+            write(b2)
+            write("\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+        }.toByteArray()
+        assertEquals(part1 + part2, String(EdgeNodePool.decodeChunkedBytes(wire), Charsets.UTF_8))
+
+        val plain = "plain-not-chunked".toByteArray(Charsets.UTF_8)
+        assertEquals("plain-not-chunked", String(EdgeNodePool.decodeChunkedBytes(plain), Charsets.UTF_8))
+    }
+
+    @Test
     fun localConnectProxyRacesFailedPrimaryToHealthySecondaryAndRelaysBytes() {
-        val echoServer = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+        assertTrue(LocalConnectProxy.IPV4_LOOPBACK is Inet4Address)
+        assertEquals("127.0.0.1", LocalConnectProxy.IPV4_LOOPBACK.hostAddress)
+
+        val echoServer = ServerSocket(0, 8, LocalConnectProxy.IPV4_LOOPBACK)
         val echoPort = echoServer.localPort
         val echoThread = Thread {
             try {
@@ -174,7 +197,7 @@ class EdgeTunnelTest {
                     throw IOException("simulated dead edge node")
                 }
                 val s = Socket()
-                s.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), echoPort), timeoutMs)
+                s.connect(InetSocketAddress(LocalConnectProxy.IPV4_LOOPBACK, echoPort), timeoutMs)
                 s
             },
         )
@@ -182,9 +205,12 @@ class EdgeTunnelTest {
         try {
             val proxyPort = proxy.start()
             assertTrue(proxyPort > 0)
+            // Regression guard: must strictly bind IPv4 127.0.0.1 (never Android's IPv6 ::1 default).
+            assertEquals("127.0.0.1", proxy.bindHost)
+            assertTrue("Loopback self-check must pass on 127.0.0.1", proxy.verifyLoopbackReachable())
 
             // 1. Non-443 port must be rejected with 403 Forbidden.
-            Socket(InetAddress.getLoopbackAddress(), proxyPort).use { client ->
+            Socket(LocalConnectProxy.IPV4_LOOPBACK, proxyPort).use { client ->
                 client.soTimeout = 2000
                 client.getOutputStream().write("CONNECT pansu.cc:80 HTTP/1.1\r\nHost: pansu.cc:80\r\n\r\n".toByteArray())
                 client.getOutputStream().flush()
@@ -193,7 +219,7 @@ class EdgeTunnelTest {
             }
 
             // 2. Non-CONNECT method must be rejected with 405 Method Not Allowed.
-            Socket(InetAddress.getLoopbackAddress(), proxyPort).use { client ->
+            Socket(LocalConnectProxy.IPV4_LOOPBACK, proxyPort).use { client ->
                 client.soTimeout = 2000
                 client.getOutputStream().write("GET http://pansu.cc/ HTTP/1.1\r\nHost: pansu.cc\r\n\r\n".toByteArray())
                 client.getOutputStream().flush()
@@ -202,7 +228,7 @@ class EdgeTunnelTest {
             }
 
             // 3. Valid CONNECT pansu.cc:443 races past failed 172.64.152.5 onto healthy 104.18.41.169 and relays bytes.
-            Socket(InetAddress.getLoopbackAddress(), proxyPort).use { client ->
+            Socket(LocalConnectProxy.IPV4_LOOPBACK, proxyPort).use { client ->
                 client.soTimeout = 3000
                 val out = client.getOutputStream()
                 val inp = client.getInputStream()

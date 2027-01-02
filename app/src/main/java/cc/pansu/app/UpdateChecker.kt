@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ReleaseInfo(
     val versionTag: String,
@@ -26,6 +27,8 @@ object UpdateChecker {
     private const val PRIMARY_FEED_PATH = "/downloads/latest.json"
     private const val PRIMARY_TIMEOUT_MS = 3000
 
+    private val errorCheckAttempted = AtomicBoolean(false)
+
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "panos-update-check").apply { isDaemon = true }
     }
@@ -38,6 +41,24 @@ object UpdateChecker {
         if (now - last < CHECK_INTERVAL_MS) return
         prefs.edit().putLong(KEY_LAST_CHECK, now).apply()
 
+        executor.execute {
+            val info = fetchLatestFromFirstParty(currentVersion)
+                ?: fetchLatestFromGitHub(currentVersion)
+            if (info != null) {
+                onAvailable(info)
+            }
+        }
+    }
+
+    /**
+     * Triggered once per process when the user hits the unrecoverable error screen so hotfix
+     * releases can self-heal without waiting for the 12-hour interval.
+     */
+    fun checkOnErrorOnce(context: Context, currentVersion: String, onAvailable: (ReleaseInfo) -> Unit) {
+        if (!errorCheckAttempted.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
         executor.execute {
             val info = fetchLatestFromFirstParty(currentVersion)
                 ?: fetchLatestFromGitHub(currentVersion)

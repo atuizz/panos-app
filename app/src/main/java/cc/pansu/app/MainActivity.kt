@@ -52,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private var lastBackPressedAt = 0L
     private var currentLoadFailed = false
     private var mainFrameAutoRetries = 0
+    private var proxyFallbackTriggered = false
+    private var lastErrorCodeLabel: String = ""
     private var pendingInitialUrl: String? = null
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -181,16 +183,26 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                if (url?.startsWith("chrome-error://", ignoreCase = true) == true) return
                 currentLoadFailed = false
                 errorView.visibility = View.GONE
                 progressBar.visibility = View.VISIBLE
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                if (!currentLoadFailed && url?.startsWith("chrome-error://", ignoreCase = true) != true) {
+                    webView.visibility = View.VISIBLE
+                    errorView.visibility = View.GONE
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressBar.visibility = View.GONE
                 swipeRefresh.isRefreshing = false
-                if (!currentLoadFailed) {
+                if (!currentLoadFailed && url?.startsWith("chrome-error://", ignoreCase = true) != true) {
                     mainFrameAutoRetries = 0
+                    lastErrorCodeLabel = ""
+                    webView.visibility = View.VISIBLE
                     errorView.visibility = View.GONE
                 }
             }
@@ -202,7 +214,30 @@ class MainActivity : AppCompatActivity() {
             ) {
                 if (request?.isForMainFrame == true) {
                     currentLoadFailed = true
+                    webView.visibility = View.INVISIBLE
                     val failedUrl = request.url?.toString()
+                    val desc = error?.description?.toString()?.trim().orEmpty()
+                    lastErrorCodeLabel = desc.removePrefix("net::").take(36)
+
+                    // Circuit breaker: if local loopback proxy is ever rejected by an exotic ROM,
+                    // clear ProxyOverride immediately and reload directly instead of looping on proxy errors.
+                    if (desc.contains("ERR_PROXY_CONNECTION_FAILED", ignoreCase = true) && !proxyFallbackTriggered) {
+                        proxyFallbackTriggered = true
+                        mainFrameAutoRetries = 0
+                        errorView.visibility = View.GONE
+                        progressBar.visibility = View.VISIBLE
+                        EdgeTunnelManager.fallbackToDirect {
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    val target = failedUrl?.takeIf { LinkRouter.isSafeInternalTarget(it) }
+                                        ?: "${BuildConfig.PRIMARY_ORIGIN}/?source=android-app"
+                                    webView.loadUrl(target)
+                                }
+                            }
+                        }
+                        return
+                    }
+
                     if (LinkRouter.isSafeInternalTarget(failedUrl)) {
                         EdgeTunnelManager.reportMainFrameError()
                     }
@@ -228,6 +263,13 @@ class MainActivity : AppCompatActivity() {
                     progressBar.visibility = View.GONE
                     updateRouteStatusLabel()
                     errorView.visibility = View.VISIBLE
+                    UpdateChecker.checkOnErrorOnce(this@MainActivity, BuildConfig.VERSION_NAME) { release ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                showUpdateDialog(release)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -316,6 +358,7 @@ class MainActivity : AppCompatActivity() {
 
     fun switchRouteAndReload() {
         mainFrameAutoRetries = 0
+        webView.visibility = View.INVISIBLE
         errorView.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         EdgeTunnelManager.reportMainFrameError()
@@ -324,7 +367,11 @@ class MainActivity : AppCompatActivity() {
         webView.postDelayed(
             {
                 if (!isFinishing && !isDestroyed) {
-                    if (webView.url.isNullOrBlank()) {
+                    val current = webView.url
+                    if (current.isNullOrBlank() ||
+                        current.startsWith("chrome-error://", ignoreCase = true) ||
+                        current.equals("about:blank", ignoreCase = true)
+                    ) {
                         webView.loadUrl("${BuildConfig.PRIMARY_ORIGIN}/?source=android-app")
                     } else {
                         webView.reload()
@@ -356,10 +403,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateRouteStatusLabel() {
         val netLabel = EdgeTunnelManager.describeNetworkType(this)
-        routeStatusText.text = if (netLabel == null) {
+        val base = if (netLabel == null) {
             getString(R.string.route_status_offline)
         } else {
             getString(R.string.route_status_hint, netLabel)
+        }
+        routeStatusText.text = if (lastErrorCodeLabel.isNotBlank()) {
+            "$base · $lastErrorCodeLabel"
+        } else {
+            base
         }
     }
 

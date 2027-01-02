@@ -3,6 +3,7 @@ package cc.pansu.app
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -50,16 +51,52 @@ class LocalConnectProxy(
     val port: Int
         get() = serverSocket?.localPort ?: -1
 
+    val bindHost: String
+        get() = serverSocket?.inetAddress?.hostAddress.orEmpty()
+
+    val isRunning: Boolean
+        get() = running.get() && port > 0 && serverSocket?.isClosed == false
+
     val activeTargetIp: String?
         get() = lastActiveTargetIp.get()
 
     fun start(): Int {
-        if (running.get() && port > 0) return port
-        val ss = ServerSocket(0, 64, InetAddress.getLoopbackAddress())
+        if (isRunning) return port
+        // Explicitly bind IPv4 127.0.0.1: on Android AOSP libcore, InetAddress.getLoopbackAddress()
+        // returns IPv6 ::1 which rejects WebView ProxyController connections to 127.0.0.1.
+        val ss = ServerSocket(0, 64, IPV4_LOOPBACK)
+        check(ss.inetAddress is Inet4Address) {
+            "Expected IPv4 loopback bind, got ${ss.inetAddress}"
+        }
         serverSocket = ss
         running.set(true)
         executor.execute { acceptLoop(ss) }
         return ss.localPort
+    }
+
+    /**
+     * Active loopback self-check proving 127.0.0.1:<port> actually accepts IPv4 TCP connections
+     * and responds before WebView ProxyController is pointed at it.
+     */
+    fun verifyLoopbackReachable(timeoutMs: Int = 800): Boolean {
+        val listenPort = port
+        if (!running.get() || listenPort <= 0) return false
+        var sock: Socket? = null
+        return try {
+            sock = Socket()
+            sock.tcpNoDelay = true
+            sock.connect(InetSocketAddress(IPV4_LOOPBACK, listenPort), timeoutMs)
+            sock.soTimeout = timeoutMs
+            val out = sock.getOutputStream()
+            out.write("PING / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val statusLine = readConnectHeaderBlock(sock.getInputStream())
+            statusLine?.startsWith("HTTP/1.1 405") == true
+        } catch (_: Exception) {
+            false
+        } finally {
+            closeQuietly(sock)
+        }
     }
 
     /**
@@ -346,8 +383,11 @@ class LocalConnectProxy(
     companion object {
         private const val HEADER_READ_TIMEOUT_MS = 5000
         private const val MAX_HEADER_BYTES = 8192
-        private const val DEFAULT_CONNECT_TIMEOUT_MS = 2500
+        private const val DEFAULT_CONNECT_TIMEOUT_MS = 3000
         private const val DEFAULT_RACE_STAGGER_MS = 220L
+
+        // Guaranteed IPv4 127.0.0.1 without DNS lookup (avoids Android's IPv6 ::1 loopback default).
+        val IPV4_LOOPBACK: InetAddress = InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1))
 
         fun defaultDial(ip: String, port: Int, timeoutMs: Int): Socket {
             val socket = Socket()
